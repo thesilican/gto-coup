@@ -10,35 +10,33 @@ pub enum Role {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PlayerRoles {
-    Two(Role, Role),
+pub enum RoleSet {
+    // If a player has two roles, they must be in sorted order
+    Two([Role; 2]),
     One(Role),
     Zero,
 }
 
-impl PlayerRoles {
+impl RoleSet {
     pub fn new_zero() -> Self {
-        PlayerRoles::Zero
+        RoleSet::Zero
     }
 
     pub fn new_one(role: Role) -> Self {
-        PlayerRoles::One(role)
+        RoleSet::One(role)
     }
 
     pub fn new_two(role1: Role, role2: Role) -> Self {
-        let (r1, r2) = if role1 < role2 {
-            (role1, role2)
-        } else {
-            (role2, role1)
-        };
-        PlayerRoles::Two(r1, r2)
+        let mut roles = [role1, role2];
+        roles.sort();
+        RoleSet::Two(roles)
     }
 
     fn has(&self, role: Role) -> bool {
         match self {
-            &PlayerRoles::Two(r1, r2) => r1 == role || r2 == role,
-            &PlayerRoles::One(r) => r == role,
-            &PlayerRoles::Zero => false,
+            &RoleSet::Two([r1, r2]) => r1 == role || r2 == role,
+            &RoleSet::One(r) => r == role,
+            &RoleSet::Zero => false,
         }
     }
 }
@@ -46,68 +44,73 @@ impl PlayerRoles {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Player {
     coins: u8,
-    roles: PlayerRoles,
+    roles: RoleSet,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Action {
+    // Main Actions
     Income,
     ForeignAid,
     Coup(u8),
     Tax,
     Assassinate(u8),
-    Exchange(PlayerRoles),
+    Exchange(RoleSet),
     Steal(u8),
-    FlipRole(u8),
+    // Response: allow action
+    Allow,
+    // Response: block action
+    Block,
+    // Response: flip role
+    Flip(u8),
 }
 
+// How many players are in the game
 pub const PLAYER_COUNT: usize = 2;
+// The number of roles in the exchange role pool
 pub const ROLE_POOL_COUNT: usize = 3;
+
+// Indicates whether the game is in a "response" state
+// i.e. a player is making a choice in response to another player's action
+// u8 is index of the player that is responding
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Response {
+    None,
+    ForeignAid(u8),
+    Steal(u8),
+    Assassinate(u8),
+    Coup(u8),
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Game {
+    // Index of active player. Invariant: this should never point to a dead player
     active: u8,
-    couped: Option<u8>,
+    response: Response,
     players: [Player; PLAYER_COUNT],
-    role_pool: [Role; ROLE_POOL_COUNT],
+    pool: [Role; ROLE_POOL_COUNT],
 }
 
 impl Game {
-    /// Index of the player whose turn it is.
     pub fn active(&self) -> usize {
         self.active as usize
     }
 
-    /// If the game is over (exactly one player still has any influence),
-    /// returns the index of the sole surviving player. Otherwise `None`.
     pub fn winner(&self) -> Option<usize> {
-        let mut alive = (0..PLAYER_COUNT).filter(|&i| self.players[i].roles != PlayerRoles::Zero);
+        // Iterator over all players that are still alive
+        let mut alive = (0..PLAYER_COUNT).filter(|&i| self.players[i].roles != RoleSet::Zero);
         match (alive.next(), alive.next()) {
             (Some(only), None) => Some(only),
             _ => None,
         }
     }
 
-    pub fn new(
-        p1_roles: PlayerRoles,
-        p2_roles: PlayerRoles,
-        starting_coins: u8,
-        role_pool: [Role; ROLE_POOL_COUNT],
-    ) -> Self {
+    pub fn new(p1: RoleSet, p2: RoleSet, coins: u8, pool: [Role; ROLE_POOL_COUNT]) -> Self {
         Game {
             active: 0,
-            couped: None,
-            players: [
-                Player {
-                    coins: starting_coins,
-                    roles: p1_roles,
-                },
-                Player {
-                    coins: starting_coins,
-                    roles: p2_roles,
-                },
-            ],
-            role_pool,
+            response: Response::None,
+            players: [Player { coins, roles: p1 }, Player { coins, roles: p2 }],
+            pool,
         }
     }
 
@@ -116,32 +119,62 @@ impl Game {
         let active = self.active as usize;
         let active_player = &self.players[active];
 
-        if active_player.roles == PlayerRoles::Zero {
+        if active_player.roles == RoleSet::Zero {
             panic!("active player is dead");
         }
 
-        // If we're in a couped state, the only legal action is FlipRole
-        match self.couped {
-            Some(p_idx) => {
-                if p_idx as usize >= PLAYER_COUNT {
-                    panic!("player index out of bounds");
-                }
+        // Handle if we're in a response state
+        match self.response {
+            Response::None => {}
+            Response::ForeignAid(p_idx) => {
                 let p = &self.players[p_idx as usize];
+                assert!(p.roles.has(Role::Duke));
+                buf.push(Action::Allow);
+                buf.push(Action::Block);
+                return buf;
+            }
+            Response::Steal(p_idx) => {
+                let p = &self.players[p_idx as usize];
+                assert!(p.roles.has(Role::Captain) || p.roles.has(Role::Ambassador));
+                buf.push(Action::Allow);
+                buf.push(Action::Block);
+                return buf;
+            }
+            Response::Assassinate(p_idx) => {
+                let p = &self.players[p_idx as usize];
+                if p.roles.has(Role::Contessa) {
+                    buf.push(Action::Block);
+                }
                 match p.roles {
-                    PlayerRoles::Two(_, _) => {
-                        buf.push(Action::FlipRole(0));
-                        buf.push(Action::FlipRole(1));
+                    RoleSet::Two(_) => {
+                        buf.push(Action::Flip(0));
+                        buf.push(Action::Flip(1));
                     }
-                    PlayerRoles::One(_) => {
-                        buf.push(Action::FlipRole(0));
+                    RoleSet::One(_) => {
+                        buf.push(Action::Flip(0));
                     }
-                    PlayerRoles::Zero => {
-                        panic!("player is already dead");
+                    RoleSet::Zero => {
+                        panic!("player is dead");
                     }
                 }
                 return buf;
             }
-            None => {}
+            Response::Coup(p_idx) => {
+                let p = &self.players[p_idx as usize];
+                match p.roles {
+                    RoleSet::Two(_) => {
+                        buf.push(Action::Flip(0));
+                        buf.push(Action::Flip(1));
+                    }
+                    RoleSet::One(_) => {
+                        buf.push(Action::Flip(0));
+                    }
+                    RoleSet::Zero => {
+                        panic!("player is dead");
+                    }
+                }
+                return buf;
+            }
         }
 
         // If the active player has 10 or more coins, they must coup
@@ -189,39 +222,37 @@ impl Game {
         // Exchange is allowed if the player has an Ambassador role
         if active_player.roles.has(Role::Ambassador) {
             let mut all = Vec::new();
-            all.extend_from_slice(&self.role_pool);
+            all.extend(&self.pool);
             match active_player.roles {
-                PlayerRoles::Two(r1, r2) => {
+                RoleSet::Two(roles) => {
                     let mut set = HashSet::new();
-                    all.push(r1);
-                    all.push(r2);
+                    all.extend(roles);
                     for i in 0..all.len() {
                         for j in 0..all.len() {
                             if i == j {
                                 continue;
                             }
-                            let role = PlayerRoles::new_two(all[i], all[j]);
+                            let role = RoleSet::new_two(all[i], all[j]);
                             if set.insert(role) {
                                 buf.push(Action::Exchange(role));
                             }
                         }
                     }
                 }
-                PlayerRoles::One(r) => {
+                RoleSet::One(r) => {
                     let mut set = HashSet::new();
                     all.push(r);
                     for i in 0..all.len() {
                         if set.insert(all[i]) {
-                            buf.push(Action::Exchange(PlayerRoles::One(all[i])));
+                            buf.push(Action::Exchange(RoleSet::One(all[i])));
                         }
                     }
                 }
-                PlayerRoles::Zero => {}
+                RoleSet::Zero => {}
             }
         }
 
-        // Steal is allowed if the player has a Captain role and
-        // the target player does not have a Captain or Ambassador role
+        // Steal is allowed if the player has a Captain role
         if active_player.roles.has(Role::Captain) {
             for i in 0..PLAYER_COUNT {
                 if i == active {
@@ -238,193 +269,166 @@ impl Game {
         let active = self.active as usize;
 
         // Ensure that the active player is alive
-        if self.players[active].roles == PlayerRoles::Zero {
-            panic!("active player is dead");
-        }
+        assert_ne!(self.players[active].roles, RoleSet::Zero);
 
-        // If being couped, must flip role
-        match (self.couped, action) {
-            (Some(_), Action::FlipRole(_)) => {}
-            (Some(_), _) => {
-                panic!("expected flip role action");
-            }
-            (None, Action::FlipRole(_)) => {
-                panic!("unexpected flip role action");
-            }
-            (None, _) => {}
-        }
-
-        // If 10+ coins, action must be coup
-        if self.players[active].coins >= 10 && self.couped.is_none() {
-            match action {
-                Action::Coup(_) => {}
-                _ => {
-                    panic!("must coup with 10+ coins");
+        match (action, self.response) {
+            (Action::Flip(role_idx), Response::Coup(p_idx) | Response::Assassinate(p_idx)) => {
+                let player = &mut self.players[p_idx as usize];
+                match (player.roles, role_idx) {
+                    (RoleSet::Two(roles), 0) => {
+                        player.roles = RoleSet::new_one(roles[1]);
+                    }
+                    (RoleSet::Two(roles), 1) => {
+                        player.roles = RoleSet::new_one(roles[0]);
+                    }
+                    (RoleSet::One(_), 0) => {
+                        player.roles = RoleSet::new_zero();
+                    }
+                    _ => panic!("invalid state"),
                 }
+                self.response = Response::None;
+                self.advance_active();
             }
-        }
-
-        match action {
-            Action::Income => {
-                self.players[active].coins += 1;
-            }
-            Action::ForeignAid => {
-                let mut opponent_duke = false;
-                for (i, p) in self.players.iter().enumerate() {
-                    if i != active && p.roles.has(Role::Duke) {
-                        opponent_duke = true;
+            (Action::Allow, Response::ForeignAid(p_idx)) => {
+                let next_duke = ((p_idx as usize + 1)..PLAYER_COUNT)
+                    .find(|&i| i != active && self.players[i].roles.has(Role::Duke));
+                match next_duke {
+                    Some(idx) => {
+                        self.response = Response::ForeignAid(idx as u8);
+                    }
+                    None => {
+                        self.response = Response::None;
+                        self.players[active].coins += 2;
+                        self.advance_active();
                     }
                 }
-                if !opponent_duke {
-                    self.players[active].coins += 2;
+            }
+            (Action::Allow, Response::Steal(p_idx)) => {
+                let player = &mut self.players[p_idx as usize];
+                let stolen = min(2, player.coins);
+                player.coins -= stolen;
+                self.players[active].coins += stolen;
+                self.response = Response::None;
+                self.advance_active();
+            }
+            (
+                Action::Block,
+                Response::Assassinate(_) | Response::ForeignAid(_) | Response::Steal(_),
+            ) => {
+                self.response = Response::None;
+                self.advance_active();
+            }
+            (Action::Income, Response::None) => {
+                self.players[active].coins += 1;
+                self.advance_active();
+            }
+            (Action::ForeignAid, Response::None) => {
+                let next_duke = (0..PLAYER_COUNT)
+                    .find(|&i| i != active && self.players[i].roles.has(Role::Duke));
+                match next_duke {
+                    Some(p_idx) => {
+                        self.response = Response::ForeignAid(p_idx as u8);
+                    }
+                    None => {
+                        self.players[active].coins += 2;
+                        self.advance_active();
+                    }
                 }
             }
-            Action::Coup(p_idx) => {
-                let p_idx = p_idx as usize;
-                if p_idx >= PLAYER_COUNT {
-                    panic!("player index out of bounds");
-                }
-                if self.players[active].coins < 7 {
-                    panic!("must have 7+ coins to coup");
-                }
+            (Action::Coup(p_idx), Response::None) => {
+                assert!((p_idx as usize) < PLAYER_COUNT);
+                assert!(self.players[active].coins >= 7);
                 self.players[active].coins -= 7;
-                self.couped = Some(p_idx as u8);
+                self.response = Response::Coup(p_idx);
             }
-            Action::Tax => {
-                if !self.players[active].roles.has(Role::Duke) {
-                    panic!("must have Duke role to tax");
-                }
+            (Action::Tax, Response::None) => {
+                assert!(self.players[active].roles.has(Role::Duke));
                 self.players[active].coins += 3;
+                self.advance_active();
             }
-            Action::Assassinate(p_idx) => {
-                if !self.players[active].roles.has(Role::Assassin) {
-                    panic!("must have Assassin role to assassinate");
-                }
-                let p_idx = p_idx as usize;
-                if p_idx >= PLAYER_COUNT {
-                    panic!("player index out of bounds");
-                }
-                if self.players[active].coins < 3 {
-                    panic!("must have 3+ coins to assassinate");
-                }
+            (Action::Assassinate(p_idx), Response::None) => {
+                assert!((p_idx as usize) < PLAYER_COUNT);
+                assert!(self.players[active].roles.has(Role::Assassin));
+                assert!(self.players[active].coins >= 3);
                 self.players[active].coins -= 3;
-                if !self.players[p_idx].roles.has(Role::Contessa) {
-                    self.couped = Some(p_idx as u8);
-                }
+                self.response = Response::Assassinate(p_idx);
             }
-            Action::Exchange(roles) => {
-                if !self.players[active].roles.has(Role::Ambassador) {
-                    panic!("must have Ambassador role to exchange");
-                }
-                // Assert that the right number of roles are being set
+            (Action::Exchange(roles), Response::None) => {
+                assert!(self.players[active].roles.has(Role::Ambassador));
                 match (roles, self.players[active].roles) {
-                    (PlayerRoles::Two(new1, new2), PlayerRoles::Two(old1, old2)) => {
-                        let mut all = [Role::Ambassador; ROLE_POOL_COUNT + 2];
-                        for i in 0..ROLE_POOL_COUNT {
-                            all[i] = self.role_pool[i];
-                        }
-                        all[ROLE_POOL_COUNT] = old1;
-                        all[ROLE_POOL_COUNT + 1] = old2;
-                        let idx1 = match all.iter().position(|&r| r == new1) {
+                    (RoleSet::Two(new), RoleSet::Two(old)) => {
+                        let mut all = Vec::new();
+                        all.extend(self.pool);
+                        all.extend(old);
+                        let idx1 = match all.iter().position(|&r| r == new[0]) {
                             Some(idx) => idx,
                             None => panic!("new role not in pool"),
                         };
                         let idx2 = match all
                             .iter()
                             .enumerate()
-                            .position(|(i, &r)| i != idx1 && r == new2)
+                            .position(|(i, &r)| i != idx1 && r == new[1])
                         {
                             Some(idx) => idx,
                             None => panic!("new role not in pool"),
                         };
                         let mut ptr = 0;
-                        for i in 0..ROLE_POOL_COUNT + 2 {
+                        for (i, &role) in all.iter().enumerate() {
                             if i != idx1 && i != idx2 {
-                                self.role_pool[ptr] = all[i];
+                                self.pool[ptr] = role;
                                 ptr += 1;
                             }
                         }
-                        assert!(ptr == ROLE_POOL_COUNT);
-                        self.role_pool.sort();
-                        self.players[active].roles = PlayerRoles::new_two(all[idx1], all[idx2]);
+                        assert_eq!(ptr, ROLE_POOL_COUNT);
+                        self.pool.sort();
+                        self.players[active].roles = RoleSet::new_two(all[idx1], all[idx2]);
                     }
-                    (PlayerRoles::One(new), PlayerRoles::One(old)) => {
-                        let mut all = [Role::Ambassador; ROLE_POOL_COUNT + 1];
-                        for i in 0..ROLE_POOL_COUNT {
-                            all[i] = self.role_pool[i];
-                        }
-                        all[ROLE_POOL_COUNT] = old;
+                    (RoleSet::One(new), RoleSet::One(old)) => {
+                        let mut all = Vec::new();
+                        all.extend(self.pool);
+                        all.push(old);
                         let idx = match all.iter().position(|&r| r == new) {
                             Some(idx) => idx,
                             None => panic!("new role not in pool"),
                         };
                         let mut ptr = 0;
-                        for i in 0..ROLE_POOL_COUNT + 1 {
+                        for (i, &role) in all.iter().enumerate() {
                             if i != idx {
-                                self.role_pool[ptr] = all[i];
+                                self.pool[ptr] = role;
                                 ptr += 1;
                             }
                         }
-                        assert!(ptr == ROLE_POOL_COUNT);
-                        self.role_pool.sort();
-                        self.players[active].roles = PlayerRoles::One(all[idx]);
+                        assert_eq!(ptr, ROLE_POOL_COUNT);
+                        self.pool.sort();
+                        self.players[active].roles = RoleSet::new_one(all[idx]);
                     }
-                    (PlayerRoles::Zero, PlayerRoles::Zero) => {
-                        panic!("this shouldn't happen");
-                    }
-                    _ => {
-                        panic!("mismatched number of roles");
-                    }
+                    (RoleSet::Zero, RoleSet::Zero) => panic!("this shouldn't happen"),
+                    _ => panic!("mismatched role count"),
                 }
                 self.players[active].roles = roles;
+                self.advance_active();
             }
-            Action::Steal(p_idx) => {
-                if !self.players[active].roles.has(Role::Captain) {
-                    panic!("must have Captain role to steal");
-                }
-                let p_idx = p_idx as usize;
-                if p_idx >= PLAYER_COUNT {
-                    panic!("player index out of bounds");
-                }
-                if !(self.players[p_idx].roles.has(Role::Captain)
-                    || self.players[p_idx].roles.has(Role::Ambassador))
+            (Action::Steal(p_idx), Response::None) => {
+                assert!((p_idx as usize) < PLAYER_COUNT);
+                assert!(self.players[active].roles.has(Role::Captain));
+                if self.players[p_idx as usize].roles.has(Role::Ambassador)
+                    || self.players[p_idx as usize].roles.has(Role::Captain)
                 {
-                    let stolen = min(2, self.players[p_idx].coins);
-                    self.players[p_idx].coins -= stolen;
+                    self.response = Response::Steal(p_idx);
+                } else {
+                    let stolen = min(2, self.players[p_idx as usize].coins);
+                    self.players[p_idx as usize].coins -= stolen;
                     self.players[active].coins += stolen;
+                    self.advance_active();
                 }
             }
-            Action::FlipRole(role_idx) => {
-                let p_idx = match self.couped {
-                    Some(idx) => idx as usize,
-                    None => panic!("not being couped"),
-                };
-                if p_idx >= PLAYER_COUNT {
-                    panic!("player index out of bounds");
-                }
-                let role_idx = role_idx as usize;
-                if role_idx >= ROLE_POOL_COUNT {
-                    panic!("role index out of bounds");
-                }
-                match self.players[p_idx].roles {
-                    PlayerRoles::Two(r0, r1) => {
-                        assert!(role_idx == 0 || role_idx == 1);
-                        let new_role = if role_idx == 0 { r1 } else { r0 };
-                        self.players[p_idx].roles = PlayerRoles::One(new_role);
-                    }
-                    PlayerRoles::One(_) => {
-                        assert!(role_idx == 0);
-                        self.players[p_idx].roles = PlayerRoles::Zero;
-                    }
-                    PlayerRoles::Zero => {
-                        panic!("player is already dead");
-                    }
-                }
-                self.couped = None;
-            }
+            _ => panic!("invalid action state"),
         }
-        let mut new_active = (active + 1) % PLAYER_COUNT;
-        while self.players[new_active].roles == PlayerRoles::Zero {
+    }
+
+    fn advance_active(&mut self) {
+        let mut new_active = (self.active as usize + 1) % PLAYER_COUNT;
+        while self.players[new_active].roles == RoleSet::Zero {
             new_active = (new_active + 1) % PLAYER_COUNT;
         }
         self.active = new_active as u8;

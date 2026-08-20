@@ -181,12 +181,12 @@ fn role_short(r: Role) -> &'static str {
 }
 
 /// All 15 distinct two-role starting hands (unordered pairs with repetition).
-fn all_hands() -> Vec<(String, PlayerRoles)> {
+fn all_hands() -> Vec<(String, RoleSet)> {
     let mut out = Vec::new();
     for i in 0..ROLES.len() {
         for j in i..ROLES.len() {
             let label = format!("{}+{}", role_short(ROLES[i]), role_short(ROLES[j]));
-            out.push((label, PlayerRoles::new_two(ROLES[i], ROLES[j])));
+            out.push((label, RoleSet::new_two(ROLES[i], ROLES[j])));
         }
     }
     out
@@ -215,6 +215,7 @@ fn main() {
     let mut matrix = vec![vec![(0u32, 0u32, 0u32); n]; n];
 
     for i in 0..n {
+        eprintln!("solving... row {}/{}", i + 1, n);
         for j in 0..n {
             for pool in &pools {
                 let game = Game::new(hands[i].1, hands[j].1, 0, *pool);
@@ -225,7 +226,6 @@ fn main() {
                 }
             }
         }
-        eprintln!("solving... row {}/{}", i + 1, n);
     }
 
     let np = pools.len() as f64;
